@@ -10,7 +10,24 @@ import (
 	"github.com/prongbang/callx"
 )
 
+// requireLivePortal skips a test unless the live-portal credentials are in the environment.
+//
+// The tests below talk to the real PEA portal. They are opt-in because `go test ./...` must not
+// reach it by accident: the AMR accounts are shared, and repeated failed logins lock them out —
+// which takes the daily meter sync down for every store on that account.
+func requireLivePortal(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"AMR_BASE_URL", "AMR_USERNAME", "AMR_PASSWORD"} {
+		if os.Getenv(key) == "" {
+			t.Skipf("skipping live-portal test: %s is not set (set AMR_BASE_URL, AMR_USERNAME and "+
+				"AMR_PASSWORD to run it — it logs in to the real portal)", key)
+		}
+	}
+}
+
 func TestAuth(t *testing.T) {
+	requireLivePortal(t)
+
 	callX := callx.New(callx.Config{
 		Timeout:            60,
 		Cookies:            true,
@@ -28,7 +45,7 @@ func TestAuth(t *testing.T) {
 		Password: os.Getenv("AMR_PASSWORD"),
 	})
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
 
 	// Write header to file
@@ -43,6 +60,8 @@ func TestAuth(t *testing.T) {
 }
 
 func TestGetAccount(t *testing.T) {
+	requireLivePortal(t)
+
 	callX := callx.New(callx.Config{
 		Timeout:            60,
 		Cookies:            true,
@@ -75,6 +94,11 @@ func TestGetAccount(t *testing.T) {
 }
 
 func TestPasswordRotation(t *testing.T) {
+	requireLivePortal(t)
+	if os.Getenv("AMR_NEW_PASSWORD") == "" {
+		t.Skip("skipping live-portal test: AMR_NEW_PASSWORD is not set (it changes the account password)")
+	}
+
 	callX := callx.New(callx.Config{
 		Timeout:            60,
 		Cookies:            true,
@@ -110,6 +134,7 @@ func TestPasswordRotation(t *testing.T) {
 	fmt.Println("err:", err)
 	fmt.Println("newSession:", newSession)
 	if err == nil {
-		fmt.Println("password changed:", credential.NewPassword)
+		// The new password is deliberately not printed — test output ends up in CI logs.
+		fmt.Println("password changed for:", credential.Username)
 	}
 }
