@@ -207,6 +207,37 @@ func (a *amrX) PasswordRotation(config PasswordRotationCredential, header *callx
 	return session, errors.New("cannot change password")
 }
 
+// profileTimeLayout is the format the daily profile table prints its timestamp labels in.
+const profileTimeLayout = "02/01/2006 15.04"
+
+// parseProfileTime parses one timestamp label from the daily profile table.
+//
+// The portal labels every 15-minute interval by its END, so a day runs 00.15, 00.30 … 23.45 and
+// closes with "24.00" — 96 labels. Go's reference layout "15" accepts hours 00-23 only, so that
+// last label fails a plain parse; before this fallback existed the row was dropped without an
+// error anywhere and every day lost its final quarter permanently.
+//
+// "D 24.00" is the end of day D, i.e. 00:00 of D+1, and it is parsed as such. That keeps the
+// label-relative contract callers already rely on: a caller that shifts a label back by 15
+// minutes to get the interval start reads D+1 00:00 as D 23:45, which is correct and needs no
+// change on their side.
+func parseProfileTime(text string, loc *time.Location) (time.Time, error) {
+	if parsed, err := time.ParseInLocation(profileTimeLayout, text, loc); err == nil {
+		return parsed, nil
+	}
+
+	if fields := strings.Fields(text); len(fields) == 2 && strings.HasPrefix(fields[1], "24.") {
+		parsed, err := time.ParseInLocation(profileTimeLayout, fields[0]+" 00."+fields[1][len("24."):], loc)
+		if err == nil {
+			// AddDate, not a 24h addition: this is a calendar day, so month and year roll over
+			// correctly (31/12 -> 01/01, 28/02 of a leap year -> 29/02).
+			return parsed.AddDate(0, 0, 1), nil
+		}
+	}
+
+	return time.Time{}, errors.Errorf("unsupported profile timestamp %q", strings.TrimSpace(text))
+}
+
 // GetProfileDaily
 // date is supported format "19/09/2024"
 func (a *amrX) GetProfileDaily(acc Account, date string) (*ProfileMeter, error) {
@@ -263,6 +294,7 @@ func (a *amrX) GetProfileDaily(acc Account, date string) (*ProfileMeter, error) 
 	maxCol := 0
 	divTable.Find("tr").Each(func(row int, s *goquery.Selection) {
 		profile := Profile{}
+		label := ""
 
 		s.Find("td").Each(func(col int, td *goquery.Selection) {
 			if row == 0 {
@@ -270,8 +302,9 @@ func (a *amrX) GetProfileDaily(acc Account, date string) (*ProfileMeter, error) 
 			} else {
 				text := td.Text()
 				if col == 0 {
-					parsedTime, t := time.ParseInLocation("02/01/2006 15.04", text, loc)
-					if t == nil {
+					label = text
+					parsedTime, tErr := parseProfileTime(text, loc)
+					if tErr == nil {
 						profile.Time = &parsedTime
 					}
 				} else if col == maxCol {
@@ -285,6 +318,15 @@ func (a *amrX) GetProfileDaily(acc Account, date string) (*ProfileMeter, error) 
 
 		if profile.Time != nil {
 			profileMeter.Profile = append(profileMeter.Profile, profile)
+			return
+		}
+
+		// A row whose label will not parse is thrown away. That is the right call for the
+		// summary rows the portal appends, but it is also how a whole quarter of every day went
+		// missing unnoticed — so it is never silent again.
+		if strings.TrimSpace(label) != "" {
+			a.logger.Warn("GetProfileDaily: dropping a profile row, its timestamp label did not parse",
+				"date", date, "meterPoint", acc.MeterPoint, "label", strings.TrimSpace(label))
 		}
 	})
 
@@ -361,14 +403,87 @@ func (a *amrX) Auth(config Credential) (*Session, error) {
 
 	if postAuthRs.Code == http.StatusFound {
 		return &Session{Header: custom.Header, Username: config.Username}, nil
-	} else {
-		a.logger.Error("Auth failure")
 	}
+
+	// Report what the portal actually answered. This used to be a fixed string claiming the
+	// password had expired, which was returned for every non-302 outcome — so an account with a
+	// wrong password, a portal outage and a blocked request all read as "password expired" and
+	// were chased in the wrong direction.
+	reason := authFailureReason(postAuthRs)
+	a.logger.Error("Auth failure", "status", postAuthRs.Code, "reason", reason)
 
 	// reset session
 	a.session = callx.Header{}
 
-	return nil, errors.New("ไม่สามารถเข้าสู่ระบบได้: รหัสผ่านใกล้หมดอายุหรือหมดอายุแล้ว")
+	return nil, errors.Errorf("ไม่สามารถเข้าสู่ระบบได้: %s", reason)
+}
+
+// authMessageMaxRunes bounds the portal text quoted in an error, so an unexpected body cannot
+// turn a login failure into a page-sized error string.
+const authMessageMaxRunes = 200
+
+// authAlertPattern matches the alert() the portal emits via ASP.NET RegisterStartupScript, which
+// is where its login errors are usually shown.
+var authAlertPattern = regexp.MustCompile(`alert\(\s*['"](.*?)['"]\s*\)`)
+
+// authMessageSelectors are the server-control ids and classes a login error is rendered into
+// when it is not an alert(). First non-empty match wins.
+var authMessageSelectors = []string{
+	"[id*='lbl']", "[id*='Lbl']", "[id*='Msg']", "[id*='msg']",
+	"[id*='Error']", "[id*='error']", "[id*='Alert']",
+	".error", ".alert", ".text-danger",
+}
+
+// authFailureReason describes a failed login using the portal's own words when it has any, and
+// the HTTP status when it does not. The status is always present because a portal that answers
+// with no message at all still has to be diagnosable.
+func authFailureReason(res callx.Response) string {
+	status := fmt.Sprintf("HTTP %d %s", res.Code, http.StatusText(res.Code))
+	message := portalMessage(res.Data)
+	if message == "" {
+		return status
+	}
+	return fmt.Sprintf("%s (%s)", message, status)
+}
+
+// portalMessage extracts the human-readable message from a portal HTML response.
+func portalMessage(body []byte) string {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(string(body)))
+	if err != nil {
+		return ""
+	}
+
+	if match := authAlertPattern.FindStringSubmatch(doc.Find("script").Text()); len(match) > 1 {
+		if msg := condense(match[1]); msg != "" {
+			return msg
+		}
+	}
+
+	message := ""
+	for _, selector := range authMessageSelectors {
+		doc.Find(selector).EachWithBreak(func(_ int, s *goquery.Selection) bool {
+			if msg := condense(s.Text()); msg != "" {
+				message = msg
+				return false
+			}
+			return true
+		})
+		if message != "" {
+			return message
+		}
+	}
+
+	return ""
+}
+
+// condense collapses whitespace and clips the result to a length that fits in an error string.
+func condense(text string) string {
+	collapsed := strings.Join(strings.Fields(text), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= authMessageMaxRunes {
+		return collapsed
+	}
+	return string(runes[:authMessageMaxRunes]) + "…"
 }
 
 func (a *amrX) GetAccount(session Session) (*Account, error) {
