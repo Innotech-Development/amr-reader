@@ -1,4 +1,4 @@
-module github.com/innotechdevops/amr-reader
+module github.com/Innotech-Development/amr-reader
 
 go 1.23.4
 

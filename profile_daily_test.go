@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	amrreader "github.com/innotechdevops/amr-reader"
+	amrreader "github.com/Innotech-Development/amr-reader"
 	"github.com/prongbang/callx"
 )
 

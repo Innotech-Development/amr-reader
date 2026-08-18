@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/goccy/go-json"
-	amrreader "github.com/innotechdevops/amr-reader"
+	amrreader "github.com/Innotech-Development/amr-reader"
 	"github.com/prongbang/callx"
 )
 
